@@ -1,3 +1,5 @@
+![GitHub release (latest by date)](https://img.shields.io/github/v/release/HeyImdaycreate/sfetch)
+
 # sfetch
 
 Suckless system info fetcher. One C file, zero dependencies, ~1.4 ms.
