@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -7,8 +9,20 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/utsname.h>
-#include <sys/sysinfo.h>
 #include <sys/statvfs.h>
+#if defined(__linux__)
+#include <sys/sysinfo.h>
+#else
+#include <strings.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <time.h>
+#if defined(__FreeBSD__)
+#include <sys/user.h>
+#elif defined(__DragonFly__) || defined(__OpenBSD__)
+#include <sys/proc.h>
+#endif
+#endif
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -42,7 +56,8 @@ static const char *logo(void)
     if (!strcasecmp(u.sysname, "Darwin"))  return LOGO_MAC;
     if (!strcasecmp(u.sysname, "FreeBSD") ||
         !strcasecmp(u.sysname, "OpenBSD") ||
-        !strcasecmp(u.sysname, "NetBSD"))  return LOGO_BSD;
+        !strcasecmp(u.sysname, "NetBSD") ||
+        !strcasecmp(u.sysname, "DragonFly"))  return LOGO_BSD;
     return LOGO_LINUX;
 }
 
@@ -71,6 +86,31 @@ static void unmap_file(char *data, size_t size)
     if (data) munmap(data, size);
 }
 
+#if !defined(__linux__)
+static long long sysctl_ll(const char *name)
+{
+    long long v = 0;
+    size_t len = sizeof v;
+    if (sysctlbyname(name, &v, &len, NULL, 0) != 0) return 0;
+    return v;
+}
+#endif
+
+static long get_uptime(void)
+{
+#if defined(__linux__)
+    struct sysinfo si;
+    sysinfo(&si);
+    return si.uptime;
+#else
+    struct timeval tv;
+    size_t len = sizeof tv;
+    int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+    if (sysctl(mib, 2, &tv, &len, NULL, 0) != 0 || !len) return 0;
+    return (long)(time(NULL) - tv.tv_sec);
+#endif
+}
+
 static const char *find_value(const char *data, size_t size, const char *key)
 {
     size_t klen = strlen(key);
@@ -81,7 +121,7 @@ static const char *find_value(const char *data, size_t size, const char *key)
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t linelen = nl ? (size_t)(nl - p) : (size_t)(end - p);
 
-        if (linelen > klen && !memcmp(p, key, klen) && p[klen] == ':') {
+        if (linelen > klen && !memcmp(p, key, klen) && (p[klen] == ':' || p[klen] == '=')) {
             const char *v = p + klen + 1;
             const char *le = nl ? nl : end;
             while (v < le && (*v == ' ' || *v == '\t')) v++;
@@ -119,7 +159,23 @@ static void read_meminfo(struct memvals *m)
     memset(m, 0, sizeof *m);
     size_t size;
     char *data = map_file("/proc/meminfo", &size);
-    if (!data) return;
+    if (!data) {
+#if !defined(__linux__)
+        long long total;
+#if defined(__OpenBSD__)
+        total = sysctl_ll("hw.physmem64");
+        if (!total) total = sysctl_ll("hw.physmem") * getpagesize();
+#else
+        total = sysctl_ll("hw.physmem");
+#endif
+        long long used = sysctl_ll("hw.usermem");
+        m->mem_total = (long)(total / 1024);
+        m->mem_avail = (long)((total - used) / 1024);
+        m->swap_total = (long)(sysctl_ll("vm.swap_total") / 1024);
+        m->swap_free = m->swap_total;
+#endif
+        return;
+    }
 
     static const struct { const char *key; size_t off; } keys[] = {
         { "MemTotal",     offsetof(struct memvals, mem_total)  },
@@ -144,7 +200,20 @@ static void get_cpu(char *buf, size_t n)
 {
     size_t size;
     char *data = map_file("/proc/cpuinfo", &size);
-    if (!data) { snprintf(buf, n, "unknown"); return; }
+    if (!data) {
+#if !defined(__linux__)
+        size_t len = n - 1;
+        buf[0] = 0;
+        if (sysctlbyname("hw.model", buf, &len, NULL, 0) != 0 || !buf[0]) {
+            len = n - 1;
+            if (sysctlbyname("machdep.cpu_brand", buf, &len, NULL, 0) != 0)
+                buf[0] = 0;
+        }
+        if (buf[0]) return;
+#endif
+        snprintf(buf, n, "unknown");
+        return;
+    }
 
     const char *v = find_value(data, size, "model name");
     if (!v) v = find_value(data, size, "Hardware");
@@ -165,7 +234,12 @@ static void get_distro(char *buf, size_t n)
 {
     size_t size;
     char *data = map_file("/etc/os-release", &size);
-    if (!data) { snprintf(buf, n, "Linux"); return; }
+    if (!data) {
+        struct utsname u;
+        if (uname(&u) == 0) snprintf(buf, n, "%s %s", u.sysname, u.release);
+        else snprintf(buf, n, "Linux");
+        return;
+    }
 
     const char *v = find_value(data, size, "PRETTY_NAME");
     if (v) copy_value(v, data, size, buf, n);
@@ -269,11 +343,47 @@ static void get_packages(char *buf, size_t n)
         snprintf(buf, n, "%d (pacman)", count);
         return;
     }
+#if defined(__OpenBSD__) || defined(__NetBSD__)
+    d = opendir("/var/db/pkg");
+    if (d) {
+        int count = 0;
+        struct dirent *e;
+        struct stat st;
+        char path[512];
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(path, sizeof path, "/var/db/pkg/%s", e->d_name);
+            if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) count++;
+        }
+        closedir(d);
+        snprintf(buf, n, "%d (pkg)", count);
+        return;
+    }
+#endif
     snprintf(buf, n, "n/a");
 }
 
 static int count_processes(void)
 {
+#if defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
+    size_t len = 0;
+    if (sysctlbyname("kern.proc.all", NULL, &len, NULL, 0) == 0 && len) {
+        char *p = malloc(len);
+        if (!p) return 0;
+        if (sysctlbyname("kern.proc.all", p, &len, NULL, 0) == 0) {
+            struct kinfo_proc *kp = (struct kinfo_proc *)p;
+            int n = (int)(len / sizeof(*kp));
+            int c = 0;
+            for (int i = 0; i < n; i++)
+                if (i == 0 || kp[i].ki_pid != kp[i-1].ki_pid) c++;
+            free(p);
+            return c;
+        }
+        free(p);
+        return 0;
+    }
+    return 0;
+#endif
     DIR *d = opendir("/proc");
     if (!d) return 0;
     int c = 0;
@@ -339,9 +449,7 @@ static void render(const char *logo_str, const char *const *body, int nbody)
 int main(void)
 {
     struct utsname u;
-    struct sysinfo si;
     uname(&u);
-    sysinfo(&si);
 
     char host[64], user[64], distro[128], kernel[128], uptime[64];
     char cpu[128], shell[64], wm[64], term[64], res[64], disk[64], pkgs[64];
@@ -356,7 +464,7 @@ int main(void)
     get_distro(distro, sizeof distro);
     snprintf(kernel, sizeof kernel, "%s %s", u.sysname, u.release);
 
-    long up = si.uptime;
+    long up = get_uptime();
     snprintf(uptime, sizeof uptime, "%ldd %ldh %ldm",
              up/86400, (up%86400)/3600, (up%3600)/60);
 
