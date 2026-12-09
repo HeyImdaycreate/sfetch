@@ -37,10 +37,12 @@
 "\\___)=(___/\n"
 
 #define LOGO_BSD \
-"  /\\   _\n"      \
-" /  \\_/ \\\n"    \
-"/    _    \\\n"   \
-"\\___/ \\___/\n"
+"/\\,-'''''-,/\\\n" \
+"\\_)       (_/\n"  \
+"|           |\n"   \
+"|           |\n"   \
+" ;         ;\n"    \
+"  '-_____-'\n"
 
 #define LOGO_MAC \
 "     .:'\n"       \
@@ -499,8 +501,8 @@ int main(void)
     snprintf(buf_wm,     sizeof buf_wm,     "wm       %s", wm);
     snprintf(buf_term,   sizeof buf_term,   "term     %s", term);
     snprintf(buf_res,    sizeof buf_res,    "res      %s", res);
-    snprintf(buf_cpu,    sizeof buf_cpu,    "cpu      %s", cpu);
-    snprintf(buf_mem,    sizeof buf_mem,    "mem      %s", mem);
+    snprintf(buf_cpu,    sizeof buf_cpu,    "cpu    %s", cpu);
+    snprintf(buf_mem,    sizeof buf_mem,    "mem    %s", mem);
     snprintf(buf_swap,   sizeof buf_swap,   "swap     %s", swap);
     snprintf(buf_disk,   sizeof buf_disk,   "disk     %s", disk);
     snprintf(buf_pkgs,   sizeof buf_pkgs,   "pkgs     %s", pkgs);
